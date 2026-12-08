@@ -5,7 +5,7 @@ This is modified with the assistance of various LLMs available in the free tier 
 Again, this is meant to be a personal tool. If you wish to use it too, you are more than welcome to. Just be aware it may not be 100% perfect as it WAS modified with AI.
 
 ## My discord
-###https://discord.com/invite/hMpZFfnqh7
+### https://discord.com/invite/hMpZFfnqh7
 Feel free to hang out! Its a very chill space welcome to all <3
 
 --- 👇 Here is the original Readme for Pandora Launcher 👇 ---
