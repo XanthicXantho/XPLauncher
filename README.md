@@ -28,7 +28,7 @@ Work in progress
 
 ## FAQ
 
-### Discord Server (Pandora)
+### Discord Server
 
 https://pandora.moulberry.com/discord
 
