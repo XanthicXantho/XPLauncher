@@ -1,12 +1,14 @@
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 
-use bridge::{handle::BackendHandle, message::{MessageToBackend, SkinLibrary}, serial::AtomicOptionSerial};
+use bridge::{
+    handle::BackendHandle,
+    message::{MessageToBackend, SkinLibrary},
+    serial::AtomicOptionSerial,
+};
 use gpui::{App, Entity, Global};
 use parking_lot::RwLock;
 
-use crate::entity::{
-    account::AccountEntries, instance::InstanceEntries, metadata::FrontendMetadata
-};
+use crate::entity::{account::AccountEntries, instance::InstanceEntries, metadata::FrontendMetadata};
 
 pub mod account;
 pub mod instance;
@@ -18,7 +20,6 @@ pub struct DataEntities {
     pub metadata: Entity<FrontendMetadata>,
     pub accounts: Entity<AccountEntries>,
     pub backend_handle: BackendHandle,
-    pub theme_folder: Arc<Path>,
     pub panic_messages: Arc<PanicMessages>,
 }
 
@@ -45,7 +46,8 @@ impl DataEntities {
             true
         };
         if load {
-            self.backend_handle.send_with_serial(MessageToBackend::RequestSkinLibrary, &wrapper.serial);
+            self.backend_handle
+                .send_with_serial(MessageToBackend::RequestSkinLibrary, &wrapper.serial);
         }
 
         wrapper.skin_library.as_ref()

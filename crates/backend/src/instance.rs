@@ -1,25 +1,50 @@
 use std::{
-    collections::HashSet, hash::{DefaultHasher, Hash, Hasher}, io::Read, path::Path, sync::Arc, time::{Instant, SystemTime, UNIX_EPOCH}
+    collections::HashSet,
+    hash::{DefaultHasher, Hash, Hasher},
+    io::Read,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::Context;
 use base64::Engine;
 use bridge::{
     instance::{
-        ContentFolder, ContentSummary, ContentUpdateContext, ContentUpdateStatus, InstanceContentID, InstanceContentSummary, InstanceID, InstancePlaytime, InstanceServerSummary, InstanceStatus, InstanceWorldSummary
-    }, keep_alive::KeepAliveHandle, message::{BridgeDataLoadState, MessageToFrontend}, notify_signal::{KeepAliveNotifySignal, KeepAliveNotifySignalHandle},
+        ContentFolder, ContentSummary, ContentUpdateContext, ContentUpdateStatus, InstanceContentID,
+        InstanceContentSummary, InstanceID, InstancePath, InstancePlaytime, InstanceScreenshotSummary,
+        InstanceServerSummary, InstanceStatus, InstanceWorldSummary,
+    },
+    keep_alive::KeepAliveHandle,
+    message::{BridgeDataLoadState, MessageToFrontend},
+    notify_signal::{KeepAliveNotifySignal, KeepAliveNotifySignalHandle},
+    safe_path::SafePath,
 };
 use command::PandoraProcess;
+use enum_map::EnumMap;
 use futures::FutureExt;
 use rustc_hash::FxHashSet;
-use schema::{auxiliary::{AuxDisabledChildren, AuxiliaryContentMeta}, instance::InstanceConfiguration, loader::Loader, unique_bytes::UniqueBytes};
+use schema::{
+    auxiliary::{AuxDisabledChildren, AuxiliaryContentMeta},
+    instance::InstanceConfiguration,
+    loader::Loader,
+    unique_bytes::UniqueBytes,
+};
 use serde::{Deserialize, Serialize};
 use strum::IntoEnumIterator;
 use thiserror::Error;
 
 use ustr::Ustr;
 
-use crate::{BackendState, BackendStateFileWatching, WatchTarget, fs::{FolderChanges, IoOrSerializationError}, id_slab::{GetId, Id}, launcher_import, mod_metadata::{ContentUpdateAction, ContentUpdateKey, ModMetadataManager}, persistent::Persistent, server_list_pinger::{PingResult, ServerListPinger}};
+use crate::{
+    BackendState, BackendStateFileWatching, WatchTarget,
+    fs::{FolderChanges, IoOrSerializationError},
+    id_slab::{GetId, Id},
+    launcher_import,
+    mod_metadata::{ContentUpdateAction, ContentUpdateKey, ModMetadataManager},
+    persistent::Persistent,
+    server_list_pinger::{PingResult, ServerListPinger},
+};
 
 #[derive(Debug)]
 pub struct Instance {
@@ -47,6 +72,12 @@ pub struct Instance {
     dirty_servers: bool,
     pending_servers_load: Option<KeepAliveNotifySignalHandle>,
     servers: Option<Arc<[InstanceServerSummary]>>,
+
+    pub screenshots_path: Arc<Path>,
+    pub screenshots_state: BridgeDataLoadState,
+    dirty_screenshots: bool,
+    pending_screenshots_load: Option<KeepAliveNotifySignalHandle>,
+    screenshots: Option<Arc<[InstanceScreenshotSummary]>>,
 
     content_generation: usize,
 
@@ -118,6 +149,20 @@ impl From<IoOrSerializationError> for InstanceLoadError {
     }
 }
 
+pub struct InstanceContentDirectories {
+    pub dot_minecraft: Arc<Path>,
+    pub content_folders: EnumMap<ContentFolder, Arc<Path>>,
+}
+
+impl InstanceContentDirectories {
+    pub fn resolve(&self, instance_path: InstancePath) -> PathBuf {
+        match instance_path {
+            InstancePath::InDotMinecraft(safe_path) => safe_path.to_path(&self.dot_minecraft),
+            InstancePath::InContentFolder { folder, path } => path.to_path(&self.content_folders[folder]),
+        }
+    }
+}
+
 impl Instance {
     pub fn should_send_notifications(&self) -> bool {
         return self.name != schema::quickplay::INSTANCE_NAME;
@@ -145,6 +190,9 @@ impl Instance {
         self.saves_path = dot_minecraft_path.join("saves").into();
         self.mark_world_dirty(backend, FolderChanges::all_dirty(), true);
 
+        self.screenshots_path = dot_minecraft_path.join("screenshots").into();
+        self.mark_screenshots_dirty(backend, true);
+
         self.dot_minecraft_path = dot_minecraft_path.into();
     }
 
@@ -160,15 +208,27 @@ impl Instance {
             watch_dot_minecraft = true;
         }
 
+        if self.screenshots_state.is_not_unloaded() {
+            file_watching
+                .watch_filesystem(self.screenshots_path.clone(), WatchTarget::InstanceScreenshotsDir { id: self.id });
+            watch_dot_minecraft = true;
+        }
+
         for folder in ContentFolder::iter() {
             if self.content_state[folder].load_state.is_not_unloaded() {
-                file_watching.watch_filesystem(self.content_state[folder].path.clone(), WatchTarget::InstanceContentDir { id: self.id, folder });
+                file_watching.watch_filesystem(
+                    self.content_state[folder].path.clone(),
+                    WatchTarget::InstanceContentDir { id: self.id, folder },
+                );
                 watch_dot_minecraft = true;
             }
         }
 
         if watch_dot_minecraft {
-            file_watching.watch_filesystem(self.dot_minecraft_path.clone(), WatchTarget::InstanceDotMinecraftDir { id: self.id });
+            file_watching.watch_filesystem(
+                self.dot_minecraft_path.clone(),
+                WatchTarget::InstanceDotMinecraftDir { id: self.id },
+            );
         }
     }
 
@@ -178,8 +238,10 @@ impl Instance {
         }
         self.mark_servers_dirty(backend, reload);
         self.mark_world_dirty(backend, FolderChanges::all_dirty(), reload);
+        self.mark_screenshots_dirty(backend, reload);
     }
 
+    // todo: we can remove the second return argument because the content folder is now stored on the instancecontentsummary
     pub fn try_get_content(&self, id: InstanceContentID) -> Option<(&InstanceContentSummary, ContentFolder)> {
         for (folder, state) in &self.content_state {
             if state.generation == id.generation {
@@ -191,10 +253,21 @@ impl Instance {
         None
     }
 
-    pub async fn load_worlds(
-        backend: Arc<BackendState>,
-        id: InstanceID,
-    ) -> Option<Arc<[InstanceWorldSummary]>> {
+    pub fn get_active_content_directories(&self) -> InstanceContentDirectories {
+        let content_folders = EnumMap::from_fn(|folder| {
+            if folder == ContentFolder::Mods && self.frozen_mods_folder {
+                self.root_path.join("original_mods").into()
+            } else {
+                self.content_state[folder].path.clone()
+            }
+        });
+        InstanceContentDirectories {
+            dot_minecraft: self.dot_minecraft_path.clone(),
+            content_folders,
+        }
+    }
+
+    pub async fn load_worlds(backend: Arc<BackendState>, id: InstanceID) -> Option<Arc<[InstanceWorldSummary]>> {
         Self::load_worlds_inner(backend, id).await
     }
 
@@ -213,34 +286,33 @@ impl Instance {
                 let mut guard = backend.instance_state.write();
                 let this = guard.instances.get_mut(id)?;
 
-                if let Some(pending) = &this.pending_worlds_load && !pending.is_notified() {
+                if let Some(pending) = &this.pending_worlds_load
+                    && !pending.is_notified()
+                {
                     await_pending = Some(pending.clone());
                     continue;
                 }
 
                 let mut file_watching = backend.file_watching.write();
-                file_watching.watch_filesystem(this.dot_minecraft_path.clone(), WatchTarget::InstanceDotMinecraftDir {
-                    id: this.id,
-                });
-                file_watching.watch_filesystem(this.saves_path.clone(), WatchTarget::InstanceSavesDir {
-                    id: this.id,
-                });
+                file_watching.watch_filesystem(
+                    this.dot_minecraft_path.clone(),
+                    WatchTarget::InstanceDotMinecraftDir { id: this.id },
+                );
+                file_watching.watch_filesystem(this.saves_path.clone(), WatchTarget::InstanceSavesDir { id: this.id });
 
                 let (all_dirty, dirty_paths) = this.dirty_worlds.take();
-                let future = if let Some(last) = &this.worlds && !all_dirty {
+                let saves_path = this.saves_path.clone();
+                let future = if let Some(last) = &this.worlds
+                    && !all_dirty
+                {
                     if !dirty_paths.is_empty() {
                         let last = last.clone();
-                        tokio::task::spawn_blocking(move || {
-                            Self::load_worlds_dirty(dirty_paths, last)
-                        })
+                        tokio::task::spawn_blocking(move || Self::load_worlds_dirty(&saves_path, dirty_paths, last))
                     } else {
                         return Some(last.clone());
                     }
                 } else {
-                    let saves_path = this.saves_path.clone();
-                    tokio::task::spawn_blocking(move || {
-                        Self::load_worlds_all(&saves_path)
-                    })
+                    tokio::task::spawn_blocking(move || Self::load_worlds_all(&saves_path))
                 };
 
                 let keep_alive = KeepAliveNotifySignal::new();
@@ -255,6 +327,7 @@ impl Instance {
             let mut guard = backend.instance_state.write();
             let this = guard.instances.get_mut(id)?;
 
+            let saves_path = this.saves_path.clone();
             this.worlds = Some(worlds.clone());
             this.worlds_state.load_finished();
             let should_load = this.worlds_state.should_load();
@@ -262,14 +335,13 @@ impl Instance {
 
             backend.send.send(MessageToFrontend::InstanceWorldsUpdated {
                 id,
-                worlds: Arc::clone(&worlds)
+                worlds: Arc::clone(&worlds),
             });
 
             let mut file_watching = backend.file_watching.write();
             for summary in worlds.iter() {
-                file_watching.watch_filesystem(summary.level_path.clone(), WatchTarget::InstanceWorldDir {
-                    id,
-                });
+                let path = summary.path(&saves_path);
+                file_watching.watch_filesystem(path.into(), WatchTarget::InstanceWorldDir { id });
             }
             drop(file_watching);
 
@@ -278,7 +350,8 @@ impl Instance {
                 tokio::task::spawn(Self::load_worlds_inner(backend.clone(), id));
             }
             Some(worlds)
-        }.boxed()
+        }
+        .boxed()
     }
 
     fn load_worlds_all(saves_path: &Path) -> Arc<[InstanceWorldSummary]> {
@@ -305,9 +378,17 @@ impl Instance {
                 continue;
             }
 
+            let file_name = entry.file_name();
+            let Some(file_name) = file_name.to_str() else {
+                continue;
+            };
+            let Some(relative_path) = SafePath::new(file_name) else {
+                continue;
+            };
+
             count += 1;
 
-            match load_world_summary(&path) {
+            match load_world_summary(saves_path, relative_path) {
                 Ok(summary) => {
                     summaries.push(summary);
                 },
@@ -322,7 +403,11 @@ impl Instance {
         summaries.into()
     }
 
-    fn load_worlds_dirty(dirty: FxHashSet<Arc<Path>>, last: Arc<[InstanceWorldSummary]>) -> Arc<[InstanceWorldSummary]> {
+    fn load_worlds_dirty(
+        folder: &Path,
+        dirty: FxHashSet<SafePath>,
+        last: Arc<[InstanceWorldSummary]>,
+    ) -> Arc<[InstanceWorldSummary]> {
         log::debug!("Loading changed worlds");
         log::trace!("Changed worlds: {:?}", dirty);
 
@@ -335,13 +420,13 @@ impl Instance {
                 break;
             }
 
-            if !path.is_dir() {
+            if !path.to_path(folder).is_dir() {
                 continue;
             }
 
             count += 1;
 
-            match load_world_summary(path) {
+            match load_world_summary(folder, path.clone()) {
                 Ok(summary) => {
                     summaries.push(summary);
                 },
@@ -352,7 +437,7 @@ impl Instance {
         }
 
         for old_summary in &*last {
-            if !dirty.contains(&old_summary.level_path) && old_summary.level_path.exists() {
+            if !dirty.contains(&old_summary.relative_path) && old_summary.path(folder).exists() {
                 summaries.push(old_summary.clone());
             }
         }
@@ -366,19 +451,11 @@ impl Instance {
         summaries.into()
     }
 
-    pub async fn load_servers(
-        backend: Arc<BackendState>,
-        id: InstanceID,
-    ) -> Option<Arc<[InstanceServerSummary]>> {
+    pub async fn load_servers(backend: Arc<BackendState>, id: InstanceID) -> Option<Arc<[InstanceServerSummary]>> {
         Self::load_servers_inner(backend, id).await
     }
 
-    pub async fn reorder_servers(
-        backend: Arc<BackendState>,
-        id: InstanceID,
-        from_index: usize,
-        to_index: usize,
-    ) {
+    pub async fn reorder_servers(backend: Arc<BackendState>, id: InstanceID, from_index: usize, to_index: usize) {
         let server_dat_path = {
             let guard = backend.instance_state.read();
             let Some(instance) = guard.instances.get(id) else {
@@ -444,17 +521,22 @@ impl Instance {
                 let mut guard = backend.instance_state.write();
                 let this = guard.instances.get_mut(id)?;
 
-                if let Some(pending) = &this.pending_servers_load && !pending.is_notified() {
+                if let Some(pending) = &this.pending_servers_load
+                    && !pending.is_notified()
+                {
                     await_pending = Some(pending.clone());
                     continue;
                 }
 
                 let mut file_watching = backend.file_watching.write();
-                file_watching.watch_filesystem(this.dot_minecraft_path.clone(), WatchTarget::InstanceDotMinecraftDir {
-                    id: this.id,
-                });
+                file_watching.watch_filesystem(
+                    this.dot_minecraft_path.clone(),
+                    WatchTarget::InstanceDotMinecraftDir { id: this.id },
+                );
 
-                let future = if let Some(last) = &this.servers && !this.dirty_servers {
+                let future = if let Some(last) = &this.servers
+                    && !this.dirty_servers
+                {
                     return Some(last.clone());
                 } else {
                     let server_dat_path = this.server_dat_path.clone();
@@ -487,7 +569,7 @@ impl Instance {
 
             backend.send.send(MessageToFrontend::InstanceServersUpdated {
                 id,
-                servers: Arc::clone(&servers)
+                servers: Arc::clone(&servers),
             });
 
             keep_alive.notify();
@@ -495,10 +577,16 @@ impl Instance {
                 tokio::task::spawn(Self::load_servers_inner(backend, id));
             }
             Some(servers)
-        }.boxed()
+        }
+        .boxed()
     }
 
-    fn load_servers_all(server_dat_path: &Path, backend: &Arc<BackendState>, version: Ustr, instance: InstanceID) -> Arc<[InstanceServerSummary]> {
+    fn load_servers_all(
+        server_dat_path: &Path,
+        backend: &Arc<BackendState>,
+        version: Ustr,
+        instance: InstanceID,
+    ) -> Arc<[InstanceServerSummary]> {
         log::info!("Loading servers from {:?}", server_dat_path);
 
         if !server_dat_path.is_file() {
@@ -514,6 +602,141 @@ impl Instance {
         };
 
         result
+    }
+
+    pub async fn load_screenshots(
+        backend: Arc<BackendState>,
+        id: InstanceID,
+    ) -> Option<Arc<[InstanceScreenshotSummary]>> {
+        Self::load_screenshots_inner(backend, id).await
+    }
+
+    fn load_screenshots_inner(
+        backend: Arc<BackendState>,
+        id: InstanceID,
+    ) -> futures::future::BoxFuture<'static, Option<Arc<[InstanceScreenshotSummary]>>> {
+        async move {
+            let mut await_pending: Option<KeepAliveNotifySignalHandle> = None;
+
+            let (future, keep_alive) = loop {
+                if let Some(pending) = await_pending {
+                    pending.await_notification().await;
+                }
+
+                let mut guard = backend.instance_state.write();
+                let this = guard.instances.get_mut(id)?;
+
+                if let Some(pending) = &this.pending_screenshots_load
+                    && !pending.is_notified()
+                {
+                    await_pending = Some(pending.clone());
+                    continue;
+                }
+
+                let mut file_watching = backend.file_watching.write();
+                file_watching.watch_filesystem(
+                    this.dot_minecraft_path.clone(),
+                    WatchTarget::InstanceDotMinecraftDir { id: this.id },
+                );
+                file_watching.watch_filesystem(
+                    this.screenshots_path.clone(),
+                    WatchTarget::InstanceScreenshotsDir { id: this.id },
+                );
+
+                let future = if let Some(last) = &this.screenshots
+                    && !this.dirty_screenshots
+                {
+                    return Some(last.clone());
+                } else {
+                    let screenshots_path = this.screenshots_path.clone();
+                    tokio::task::spawn_blocking(move || Self::load_screenshots_all(&screenshots_path))
+                };
+
+                let keep_alive = KeepAliveNotifySignal::new();
+                this.pending_screenshots_load = Some(keep_alive.create_handle());
+                this.screenshots_state.load_started();
+
+                this.dirty_screenshots = false;
+
+                break (future, keep_alive);
+            };
+
+            let screenshots = future.await.unwrap();
+
+            let mut guard = backend.instance_state.write();
+            let this = guard.instances.get_mut(id)?;
+
+            this.screenshots = Some(screenshots.clone());
+            this.screenshots_state.load_finished();
+            let should_load = this.screenshots_state.should_load();
+            drop(guard);
+
+            backend.send.send(MessageToFrontend::InstanceScreenshotsUpdated {
+                id,
+                screenshots: Arc::clone(&screenshots),
+            });
+
+            keep_alive.notify();
+            if should_load {
+                tokio::task::spawn(Self::load_screenshots_inner(backend, id));
+            }
+            Some(screenshots)
+        }
+        .boxed()
+    }
+
+    // Screenshots are cheap to list, so any change just rescans the folder
+    fn load_screenshots_all(screenshots_path: &Path) -> Arc<[InstanceScreenshotSummary]> {
+        log::debug!("Loading screenshots from {:?}", screenshots_path);
+
+        let Ok(directory) = std::fs::read_dir(screenshots_path) else {
+            return Arc::from([]);
+        };
+
+        let mut screenshots = Vec::new();
+        for entry in directory.flatten() {
+            let path = entry.path();
+            let Some(filename) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let is_image = path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("png") || ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg")
+            });
+            if !is_image {
+                continue;
+            }
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+
+            let mut time = SystemTime::UNIX_EPOCH;
+            if let Ok(created) = metadata.created() {
+                time = time.max(created);
+            }
+            if let Ok(modified) = metadata.modified() {
+                time = time.max(modified);
+            }
+            let modified_unix_ms = time
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+
+            screenshots.push(InstanceScreenshotSummary {
+                filename: filename.into(),
+                path: path.into(),
+                modified_unix_ms,
+                size_in_bytes: metadata.len(),
+            });
+        }
+
+        screenshots
+            .sort_by(|a, b| b.modified_unix_ms.cmp(&a.modified_unix_ms).then_with(|| a.filename.cmp(&b.filename)));
+
+        screenshots.into()
     }
 
     pub async fn load_content(
@@ -541,26 +764,36 @@ impl Instance {
                 let this = guard.instances.get_mut(id)?;
                 let state = &mut this.content_state[content_folder];
 
-                if let Some(pending) = &state.pending_load && !pending.is_notified() {
+                if let Some(pending) = &state.pending_load
+                    && !pending.is_notified()
+                {
                     await_pending = Some(pending.clone());
                     continue;
                 }
 
                 let mut file_watching = backend.file_watching.write();
-                file_watching.watch_filesystem(this.dot_minecraft_path.clone(), WatchTarget::InstanceDotMinecraftDir {
-                    id: this.id,
-                });
-                file_watching.watch_filesystem(state.path.clone(), WatchTarget::InstanceContentDir {
-                    id: this.id,
-                    folder: content_folder
-                });
-
-                if this.frozen_mods_folder && content_folder == ContentFolder::Mods && let Some(last) = &state.summaries {
-                    return Some(last.clone());
-                }
+                file_watching.watch_filesystem(
+                    this.dot_minecraft_path.clone(),
+                    WatchTarget::InstanceDotMinecraftDir { id: this.id },
+                );
+                file_watching.watch_filesystem(
+                    state.path.clone(),
+                    WatchTarget::InstanceContentDir {
+                        id: this.id,
+                        folder: content_folder,
+                    },
+                );
 
                 let (all_dirty, dirty_paths) = state.dirty_paths.take();
-                let future = if let Some(last) = &state.summaries && !all_dirty {
+                let folder = if content_folder == ContentFolder::Mods && this.frozen_mods_folder {
+                    this.root_path.join("original_mods").into()
+                } else {
+                    state.path.clone()
+                };
+
+                let future = if let Some(last) = &state.summaries
+                    && !all_dirty
+                {
                     if !dirty_paths.is_empty() {
                         let mod_metadata_manager = backend.mod_metadata_manager.clone();
                         let last = last.clone();
@@ -568,19 +801,26 @@ impl Instance {
                         let for_loader = config.loader;
                         let for_version = config.minecraft_version;
                         tokio::task::spawn_blocking(move || {
-                            Self::load_content_dirty(dirty_paths, mod_metadata_manager, last, for_loader, for_version)
+                            Self::load_content_dirty(
+                                &folder,
+                                content_folder,
+                                dirty_paths,
+                                mod_metadata_manager,
+                                last,
+                                for_loader,
+                                for_version,
+                            )
                         })
                     } else {
                         return Some(last.clone());
                     }
                 } else {
-                    let path = state.path.clone();
                     let mod_metadata_manager = backend.mod_metadata_manager.clone();
                     let config = this.configuration.get();
                     let for_loader = config.loader;
                     let for_version = config.minecraft_version;
                     tokio::task::spawn_blocking(move || {
-                        Self::load_content_all(&path, mod_metadata_manager, for_loader, for_version)
+                        Self::load_content_all(&folder, content_folder, mod_metadata_manager, for_loader, for_version)
                     })
                 };
 
@@ -606,7 +846,10 @@ impl Instance {
                 };
             }
 
-            if content_folder == ContentFolder::Shaders && !result.is_empty() && !this.configuration.get().show_shader_tab {
+            if content_folder == ContentFolder::Shaders
+                && !result.is_empty()
+                && !this.configuration.get().show_shader_tab
+            {
                 this.configuration.modify(|config| {
                     config.show_shader_tab = true;
                 });
@@ -649,7 +892,7 @@ impl Instance {
             backend.send.send(MessageToFrontend::InstanceContentUpdated {
                 id,
                 content_folder,
-                content: Arc::clone(&result)
+                content: Arc::clone(&result),
             });
 
             keep_alive.notify();
@@ -657,18 +900,20 @@ impl Instance {
                 tokio::task::spawn(Self::load_content_inner(backend, id, content_folder));
             }
             Some(result)
-        }.boxed()
+        }
+        .boxed()
     }
 
     fn load_content_all(
-        path: &Path,
+        folder: &Path,
+        content_folder: ContentFolder,
         mod_metadata_manager: Arc<ModMetadataManager>,
         for_loader: Loader,
-        for_version: Ustr
+        for_version: Ustr,
     ) -> Vec<InstanceContentSummary> {
-        log::info!("Loading all content from {:?}", path);
+        log::info!("Loading all content from {:?}", folder);
 
-        let Ok(directory) = std::fs::read_dir(&path) else {
+        let Ok(directory) = std::fs::read_dir(folder) else {
             return Vec::new();
         };
 
@@ -682,13 +927,30 @@ impl Instance {
                 continue;
             };
 
-            if let Some(summary) = create_instance_content_summary(&entry.path(), &mod_metadata_manager, for_loader, for_version) {
+            let file_name = entry.file_name();
+            let Some(file_name) = file_name.to_str() else {
+                continue;
+            };
+            let Some(relative_path) = SafePath::new(file_name) else {
+                continue;
+            };
+
+            if let Some(summary) = create_instance_content_summary(
+                folder,
+                content_folder,
+                relative_path,
+                &mod_metadata_manager,
+                for_loader,
+                for_version,
+            ) {
                 summaries.push(summary);
             }
         }
 
         summaries.sort_by(|a, b| {
-            a.content_summary.id.cmp(&b.content_summary.id)
+            a.content_summary
+                .id
+                .cmp(&b.content_summary.id)
                 .then_with(|| lexical_sort::natural_lexical_cmp(&a.filename, &b.filename))
         });
 
@@ -696,7 +958,9 @@ impl Instance {
     }
 
     fn load_content_dirty(
-        dirty: FxHashSet<Arc<Path>>,
+        folder: &Path,
+        content_folder: ContentFolder,
+        dirty: FxHashSet<SafePath>,
         mod_metadata_manager: Arc<ModMetadataManager>,
         last: Arc<[InstanceContentSummary]>,
         for_loader: Loader,
@@ -710,19 +974,26 @@ impl Instance {
         let mut alternative_dirty = HashSet::new();
 
         for path in dirty.iter() {
-            let mut alternate_path = path.to_path_buf();
-            if let Some(extension) = path.extension() && extension == "disabled" {
-                alternate_path.set_extension("");
-            } else {
-                alternate_path.add_extension("disabled");
-            };
+            let alternate_path = path.with_toggled_extension("disabled");
 
-            let check_alternative = !dirty.contains(&*alternate_path);
-
-            if let Some(summary) = create_instance_content_summary(&path, &mod_metadata_manager, for_loader, for_version) {
+            if let Some(summary) = create_instance_content_summary(
+                folder,
+                content_folder,
+                path.clone(),
+                &mod_metadata_manager,
+                for_loader,
+                for_version,
+            ) {
                 summaries.push(summary);
-            } else if check_alternative {
-                if let Some(summary) = create_instance_content_summary(&alternate_path, &mod_metadata_manager, for_loader, for_version) {
+            } else if !dirty.contains(&alternate_path) {
+                if let Some(summary) = create_instance_content_summary(
+                    folder,
+                    content_folder,
+                    alternate_path.clone(),
+                    &mod_metadata_manager,
+                    for_loader,
+                    for_version,
+                ) {
                     summaries.push(summary);
                 }
             }
@@ -731,15 +1002,17 @@ impl Instance {
         }
 
         for old_summary in &*last {
-            if !dirty.contains(&old_summary.path) && !alternative_dirty.contains(&*old_summary.path) {
-                if old_summary.path.exists() {
+            if !dirty.contains(&old_summary.relative_path) && !alternative_dirty.contains(&old_summary.relative_path) {
+                if old_summary.content_folder == content_folder && old_summary.relative_path.to_path(folder).exists() {
                     summaries.push(old_summary.clone());
                 }
             }
         }
 
         summaries.sort_by(|a, b| {
-            a.content_summary.id.cmp(&b.content_summary.id)
+            a.content_summary
+                .id
+                .cmp(&b.content_summary.id)
                 .then_with(|| lexical_sort::natural_lexical_cmp(&a.filename, &b.filename))
         });
 
@@ -756,7 +1029,9 @@ impl Instance {
 
         let info_path: Arc<Path> = path.join("info_v1.json").into();
 
-        let instance_info = if !info_path.exists() && let Some(fallback) = launcher_import::try_load_from_other_launcher_formats(&path) {
+        let instance_info = if !info_path.exists()
+            && let Some(fallback) = launcher_import::try_load_from_other_launcher_formats(&path)
+        {
             Persistent::load_or(info_path.clone(), fallback)
         } else {
             Persistent::try_load(info_path.clone())?
@@ -768,6 +1043,7 @@ impl Instance {
 
         let saves_path = dot_minecraft_path.join("saves");
         let server_dat_path = dot_minecraft_path.join("servers.dat");
+        let screenshots_path = dot_minecraft_path.join("screenshots");
 
         let content_state = enum_map::EnumMap::from_fn(|content_type: ContentFolder| {
             ContentFolderState::new(dot_minecraft_path.join(content_type.folder_name()).into())
@@ -782,6 +1058,7 @@ impl Instance {
             dot_minecraft_path: dot_minecraft_path.into(),
             server_dat_path: server_dat_path.into(),
             saves_path: saves_path.into(),
+            screenshots_path: screenshots_path.into(),
             name: path.file_name().unwrap().to_string_lossy().into_owned().into(),
             icon,
             configuration: instance_info,
@@ -801,6 +1078,11 @@ impl Instance {
             dirty_servers: true,
             pending_servers_load: None,
             servers: None,
+
+            screenshots_state: BridgeDataLoadState::default(),
+            dirty_screenshots: true,
+            pending_screenshots_load: None,
+            screenshots: None,
 
             content_generation: 0,
 
@@ -834,11 +1116,33 @@ impl Instance {
         }
     }
 
-    pub fn mark_content_dirty(&mut self, backend: &Arc<BackendState>, content_folder: ContentFolder, mut changes: FolderChanges, reload: bool) {
+    pub fn mark_screenshots_dirty(&mut self, backend: &Arc<BackendState>, reload: bool) {
+        if self.dirty_screenshots {
+            return;
+        }
+        self.dirty_screenshots = true;
+
+        self.screenshots_state.set_dirty();
+        if reload && self.screenshots_state.should_load() {
+            tokio::task::spawn(Self::load_screenshots_inner(backend.clone(), self.id));
+        }
+    }
+
+    pub fn mark_content_dirty(
+        &mut self,
+        backend: &Arc<BackendState>,
+        content_folder: ContentFolder,
+        mut changes: FolderChanges,
+        reload: bool,
+    ) {
         if changes.is_empty() {
             return;
         }
         let state = &mut self.content_state[content_folder];
+
+        if state.dirty_paths.is_all_dirty() {
+            return;
+        }
 
         let (all_dirty, paths) = changes.take();
 
@@ -848,7 +1152,7 @@ impl Instance {
             let mut total_aux_paths = 0;
             for path in &paths {
                 if let Some(filename) = path.file_name() {
-                    if filename.as_encoded_bytes().ends_with(b".aux.json") {
+                    if filename.ends_with(".aux.json") {
                         total_aux_paths += 1;
                         continue;
                     }
@@ -861,12 +1165,12 @@ impl Instance {
                 let mut used_aux_paths = FxHashSet::default();
                 if let Some(summaries) = &state.summaries {
                     for summary in summaries.iter() {
-                        let Some(aux_path) = crate::fs::pandora_aux_path_for_content(&summary) else {
+                        let Some(aux_path) = crate::fs::pandora_relative_aux_path_for_content(&summary) else {
                             continue;
                         };
-                        if paths.contains(aux_path.as_path()) {
+                        if paths.contains(&aux_path) {
                             used_aux_paths.insert(aux_path);
-                            state.dirty_paths.dirty_path(summary.path.clone());
+                            state.dirty_paths.dirty_path(summary.relative_path.clone());
                         }
                     }
                 }
@@ -917,9 +1221,8 @@ impl Instance {
 
     pub fn playtime(&mut self) -> InstancePlaytime {
         let stats = self.stats.get().clone();
-        let current_session_secs = self.session_started_at
-            .map(|started_at| started_at.elapsed().as_secs())
-            .unwrap_or(0);
+        let current_session_secs =
+            self.session_started_at.map(|started_at| started_at.elapsed().as_secs()).unwrap_or(0);
 
         InstancePlaytime {
             total_secs: stats.total_playtime_secs.saturating_add(current_session_secs),
@@ -937,7 +1240,9 @@ impl Instance {
             InstanceStatus::Running
         } else if !self.closing_processes.is_empty() {
             InstanceStatus::Stopping
-        } else if let Some(keepalive) = &self.launch_keepalive && keepalive.is_alive() {
+        } else if let Some(keepalive) = &self.launch_keepalive
+            && keepalive.is_alive()
+        {
             InstanceStatus::Launching
         } else {
             InstanceStatus::NotRunning
@@ -976,23 +1281,34 @@ fn unix_time_ms_now() -> Option<i64> {
     i64::try_from(duration.as_millis()).ok()
 }
 
-fn create_instance_content_summary(path: &Path, mod_metadata_manager: &Arc<ModMetadataManager>, for_loader: Loader, for_version: Ustr) -> Option<InstanceContentSummary> {
+fn create_instance_content_summary(
+    folder: &Path,
+    folder_type: ContentFolder,
+    relative_path: SafePath,
+    mod_metadata_manager: &Arc<ModMetadataManager>,
+    for_loader: Loader,
+    for_version: Ustr,
+) -> Option<InstanceContentSummary> {
+    let path = relative_path.to_path(folder);
     if !path.is_file() {
         // Special case for loading a resourcepack folder
         if let Ok(pack_mcmeta_bytes) = std::fs::read(path.join("pack.mcmeta")) {
             let pack_png_bytes = std::fs::read(path.join("pack.png")).ok();
-            return try_load_resourcepack_folder(&pack_mcmeta_bytes, pack_png_bytes.as_deref(), path);
+            return try_load_resourcepack_folder(&pack_mcmeta_bytes, pack_png_bytes.as_deref(), relative_path);
         }
 
         return None;
     }
-    let Some(filename) = path.file_name().and_then(|s| s.to_str()) else {
+    let Some(filename) = relative_path.file_name() else {
         return None;
     };
     if filename.starts_with(".pandora.") {
         return None;
     }
-    let enabled = if filename.ends_with(".jar.disabled") || filename.ends_with(".mrpack.disabled") || filename.ends_with(".zip.disabled") {
+    let enabled = if filename.ends_with(".jar.disabled")
+        || filename.ends_with(".mrpack.disabled")
+        || filename.ends_with(".zip.disabled")
+    {
         false
     } else if filename.ends_with(".jar") || filename.ends_with(".mrpack") || filename.ends_with(".zip") {
         true
@@ -1013,7 +1329,10 @@ fn create_instance_content_summary(path: &Path, mod_metadata_manager: &Arc<ModMe
         if let Ok(modified) = metadata.modified() {
             time = time.max(modified);
         }
-        time.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis().min(u64::MAX as u128) as u64
+        time.duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u64::MAX as u128) as u64
     } else {
         0
     };
@@ -1021,7 +1340,7 @@ fn create_instance_content_summary(path: &Path, mod_metadata_manager: &Arc<ModMe
     let summary = mod_metadata_manager.get_file(&mut file, metadata, path.extension());
 
     let filename_without_disabled = if !enabled {
-        &filename[..filename.len()-".disabled".len()]
+        &filename[..filename.len() - ".disabled".len()]
     } else {
         filename
     };
@@ -1034,18 +1353,27 @@ fn create_instance_content_summary(path: &Path, mod_metadata_manager: &Arc<ModMe
 
     let content_source = mod_metadata_manager.read_content_sources().get(&summary.hash);
 
-    let lowercase_search_keys = summary.id.as_ref().map(lowercase_arc).into_iter()
+    let lowercase_search_keys = summary
+        .id
+        .as_ref()
+        .map(lowercase_arc)
+        .into_iter()
         .chain(summary.name.as_ref().map(lowercase_arc).into_iter())
         .chain(std::iter::once(lowercase_arc(&filename)))
         .collect();
 
-    let disabled_children = read_disabled_children_for(&summary, path).unwrap_or_default();
+    let disabled_children = read_disabled_children_for(folder, &summary, &relative_path).unwrap_or_default();
 
-    let update_status = mod_metadata_manager.updates.read().get(&ContentUpdateKey {
-        hash: summary.hash,
-        loader: for_loader,
-        version: for_version,
-    }).map(ContentUpdateAction::to_status).unwrap_or(ContentUpdateStatus::Unknown);
+    let update_status = mod_metadata_manager
+        .updates
+        .read()
+        .get(&ContentUpdateKey {
+            hash: summary.hash,
+            loader: for_loader,
+            version: for_version,
+        })
+        .map(ContentUpdateAction::to_status)
+        .unwrap_or(ContentUpdateStatus::Unknown);
 
     Some(InstanceContentSummary {
         content_summary: summary,
@@ -1054,7 +1382,8 @@ fn create_instance_content_summary(path: &Path, mod_metadata_manager: &Arc<ModMe
         filename,
         filename_hash,
         modified_unix_ms,
-        path: path.into(),
+        content_folder: folder_type,
+        relative_path,
         can_toggle: true,
         enabled,
         content_source,
@@ -1072,8 +1401,12 @@ fn lowercase_arc(s: &Arc<str>) -> Arc<str> {
     }
 }
 
-fn try_load_resourcepack_folder(pack_mcmeta_bytes: &[u8], pack_png_bytes: Option<&[u8]>, path: &Path) -> Option<InstanceContentSummary> {
-    let Some(filename) = path.file_name().and_then(|s| s.to_str()) else {
+fn try_load_resourcepack_folder(
+    pack_mcmeta_bytes: &[u8],
+    pack_png_bytes: Option<&[u8]>,
+    relative_path: SafePath,
+) -> Option<InstanceContentSummary> {
+    let Some(filename) = relative_path.file_name() else {
         return None;
     };
 
@@ -1085,7 +1418,11 @@ fn try_load_resourcepack_folder(pack_mcmeta_bytes: &[u8], pack_png_bytes: Option
 
     let filename: Arc<str> = filename.into();
 
-    let lowercase_search_keys = summary.id.as_ref().map(lowercase_arc).into_iter()
+    let lowercase_search_keys = summary
+        .id
+        .as_ref()
+        .map(lowercase_arc)
+        .into_iter()
         .chain(summary.name.as_ref().map(lowercase_arc).into_iter())
         .chain(std::iter::once(lowercase_arc(&filename)))
         .collect();
@@ -1097,7 +1434,8 @@ fn try_load_resourcepack_folder(pack_mcmeta_bytes: &[u8], pack_png_bytes: Option
         filename,
         filename_hash,
         modified_unix_ms: 0,
-        path: path.into(),
+        content_folder: ContentFolder::ResourcePacks,
+        relative_path,
         can_toggle: false,
         enabled: true,
         content_source: schema::content::ContentSource::Manual,
@@ -1107,15 +1445,17 @@ fn try_load_resourcepack_folder(pack_mcmeta_bytes: &[u8], pack_png_bytes: Option
 }
 
 fn read_disabled_children_for(
+    folder: &Path,
     summary: &ContentSummary,
-    path: &Path,
+    relative_path: &SafePath,
 ) -> Option<AuxDisabledChildren> {
-    let aux_path = crate::fs::pandora_aux_path(&summary.id, &summary.name, path)?;
-    let aux: AuxiliaryContentMeta = crate::fs::read_json(&aux_path).ok()?;
+    let aux_path = crate::fs::pandora_relative_aux_path(&summary.id, &summary.name, relative_path)?;
+    let aux: AuxiliaryContentMeta = crate::fs::read_json(&aux_path.to_path(folder)).ok()?;
     Some(aux.disabled_children)
 }
 
-fn load_world_summary(path: &Path) -> anyhow::Result<InstanceWorldSummary> {
+fn load_world_summary(folder: &Path, relative_path: SafePath) -> anyhow::Result<InstanceWorldSummary> {
+    let path = relative_path.to_path(folder);
     let level_dat_path = path.join("level.dat");
     if !level_dat_path.is_file() {
         anyhow::bail!("level.dat doesn't exist");
@@ -1138,7 +1478,9 @@ fn load_world_summary(path: &Path) -> anyhow::Result<InstanceWorldSummary> {
 
     let folder = path.file_name().context("Unable to get filename")?.to_string_lossy();
 
-    let subtitle = if let Some(date_time) = chrono::DateTime::from_timestamp_millis(last_played) && last_played > 0 {
+    let subtitle = if let Some(date_time) = chrono::DateTime::from_timestamp_millis(last_played)
+        && last_played > 0
+    {
         let date_time = date_time.with_timezone(&chrono::Local);
         format!("{} ({})", folder, date_time.format("%d/%m/%Y %H:%M")).into()
     } else {
@@ -1161,13 +1503,18 @@ fn load_world_summary(path: &Path) -> anyhow::Result<InstanceWorldSummary> {
     Ok(InstanceWorldSummary {
         title,
         subtitle,
-        level_path: path.into(),
+        relative_path,
         last_played,
         png_icon: icon,
     })
 }
 
-fn load_servers_summary(server_dat_path: &Path, backend: &Arc<BackendState>, version: Ustr, instance: InstanceID) -> anyhow::Result<Vec<InstanceServerSummary>> {
+fn load_servers_summary(
+    server_dat_path: &Path,
+    backend: &Arc<BackendState>,
+    version: Ustr,
+    instance: InstanceID,
+) -> anyhow::Result<Vec<InstanceServerSummary>> {
     let raw = std::fs::read(server_dat_path)?;
 
     let mut nbt_data = raw.as_slice();
@@ -1208,7 +1555,10 @@ fn load_servers_summary(server_dat_path: &Path, backend: &Arc<BackendState>, ver
             && let Some(icon) = &status.favicon
             && let Some(base64) = icon.strip_prefix("data:image/png;base64,")
         {
-            base64::engine::general_purpose::STANDARD.decode(base64.replace('\n', "")).map(UniqueBytes::from).ok()
+            base64::engine::general_purpose::STANDARD
+                .decode(base64.replace('\n', ""))
+                .map(UniqueBytes::from)
+                .ok()
         } else {
             None
         };
